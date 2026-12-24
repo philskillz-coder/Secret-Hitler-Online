@@ -20,10 +20,13 @@ export const CHECK_LOGIN = "/check-login";
 export const NEW_LOBBY = "/new-lobby";
 export const WEBSOCKET = "/game";
 export const SERVER_PING = "/ping";
-export const MAX_FAILED_CONNECTIONS = 5;
+export const MAX_FAILED_CONNECTIONS = 15;
 export const LOBBY_CODE_LENGTH = 4;
 export const SERVER_TIMEOUT = 4000;
-export const PING_INTERVAL = 50000;
+export const PING_INTERVAL = 15000;
+export const PONG_TIMEOUT = 10000;
+export const RECONNECT_BASE_DELAY = 500;
+export const RECONNECT_MAX_DELAY = 5000;
 
 //////// Game Constants
 export const MIN_PLAYERS = 5;

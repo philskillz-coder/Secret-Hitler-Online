@@ -42,6 +42,9 @@ public class Lobby implements Serializable {
     /* Used to reassign users to previously chosen images if they disconnect */
     final private ConcurrentHashMap<String, String> usernameToPreferredIcon;
 
+    /* Tracks reconnect tokens so a player can seamlessly replace their own stale connection */
+    transient private ConcurrentHashMap<String, String> usernameToReconnectToken;
+
     public static long LOBBY_TIMEOUT_DURATION_IN_MIN = 10;
     public static float PLAYER_TIMEOUT_IN_SEC = 3;
     public static float CPU_ACTION_DELAY_IN_SEC = 4;
@@ -64,6 +67,7 @@ public class Lobby implements Serializable {
         usersInGame = new ConcurrentSkipListSet<>();
         usernameToIcon = new ConcurrentHashMap<>();
         usernameToPreferredIcon = new ConcurrentHashMap<>();
+        usernameToReconnectToken = new ConcurrentHashMap<>();
         cpuPlayers = new ConcurrentSkipListSet<>();
         resetTimeout();
     }
@@ -145,18 +149,86 @@ public class Lobby implements Serializable {
         return userToUsername.values().contains(name);
     }
 
+    private boolean isConnectionOpen(WsContext ctx) {
+        return ctx != null && (ctx.session == null || ctx.session.isOpen());
+    }
+
+    /**
+     * Returns the current WebSocket context mapped to the given username, or null if none.
+     */
+    synchronized public WsContext getConnectionForName(String name) {
+        for (Entry<WsContext, String> entry : userToUsername.entrySet()) {
+            if (entry.getValue().equals(name)) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
+    synchronized public boolean hasOpenConnectionForName(String name) {
+        WsContext ctx = getConnectionForName(name);
+        return isConnectionOpen(ctx);
+    }
+
+    synchronized public boolean isActiveUsername(String name) {
+        return activeUsernames.contains(name);
+    }
+
+    synchronized public boolean isReconnectTokenValid(String name, String token) {
+        if (token == null || token.isEmpty() || usernameToReconnectToken == null) {
+            return false;
+        }
+        String storedToken = usernameToReconnectToken.get(name);
+        return storedToken != null && storedToken.equals(token);
+    }
+
+    /**
+     * Returns true if a reconnecting client with the given name and optional token
+     * is allowed to replace an existing connection in the pre-game lobby.
+     */
+    synchronized public boolean canReplaceUserInLobby(String name, String token) {
+        if (!hasUserWithName(name)) {
+            return false;
+        }
+        return !hasOpenConnectionForName(name) || isReconnectTokenValid(name, token);
+    }
+
+    /**
+     * Removes and returns an existing connection for {@code name} if it is already closed
+     * or if {@code token} matches the stored reconnect token for that player.
+     */
+    synchronized public WsContext detachReplaceableConnection(String name, String token) {
+        WsContext existing = getConnectionForName(name);
+        if (existing == null) {
+            return null;
+        }
+        if (!isConnectionOpen(existing) || isReconnectTokenValid(name, token)) {
+            userToUsername.remove(existing);
+            return existing;
+        }
+        return null;
+    }
+
     /**
      * Checks if a user can be added back to the lobby while a game is running.
      * 
      * @param name the name of the user to add.
      * @return true if the user can be added. A user can only be added back if they
-     *         were in the current game but were then
-     *         removed from the lobby.
-     *
+     *         were in the current game and do not currently have an open connection.
      */
     synchronized public boolean canAddUserDuringGame(String name) {
-        return (usersInGame.contains(name) && !activeUsernames.contains(name)); // the user was in the game but was
-                                                                                // disconnected.
+        return canAddUserDuringGame(name, null);
+    }
+
+    /**
+     * Checks if a user can be added back to the lobby while a game is running,
+     * allowing seamless replacement of their own stale connection when the reconnect token matches.
+     */
+    synchronized public boolean canAddUserDuringGame(String name, String token) {
+        if (!usersInGame.contains(name)) {
+            return false;
+        }
+        return !hasOpenConnectionForName(name) || isReconnectTokenValid(name, token);
     }
 
     /**
@@ -186,43 +258,61 @@ public class Lobby implements Serializable {
      *          previously in the same game but was removed.
      */
     synchronized public void addUser(WsContext context, String name) {
+        addUser(context, name, null);
+    }
+
+    synchronized public void addUser(WsContext context, String name, String token) {
         if (userToUsername.containsKey(context)) {
             throw new IllegalArgumentException("Duplicate websockets cannot be added to a lobby.");
-        } else {
-            if (isInGame()) {
-                if (canAddUserDuringGame(name)) { // This username is in the game but is not currently connected.
-                    // allow the user to be connected.
-                    userToUsername.put(context, name);
+        }
 
+        // Remove any closed or matching-token stale connection for the same player before adding.
+        detachReplaceableConnection(name, token);
+
+        if (isInGame()) {
+            if (canAddUserDuringGame(name, token)) { // This username is in the game and allowed to reconnect.
+                userToUsername.put(context, name);
+                if (!activeUsernames.contains(name)) {
+                    activeUsernames.add(name);
+                }
+                if (token != null && !token.isEmpty()) {
+                    usernameToReconnectToken.put(name, token);
+                }
+                if (!usernameToIcon.containsKey(name)) {
                     usernameToIcon.put(name, DEFAULT_ICON); // load default icon
-                    // Try setting the player's icon using their previous choice
+                }
+                // Try setting the player's icon using their previous choice
+                if (usernameToPreferredIcon.containsKey(name)) {
+                    String iconID = usernameToPreferredIcon.get(name);
+                    trySetUserIcon(iconID, context);
+                }
+            } else {
+                throw new IllegalArgumentException("Cannot add a new player to a lobby currently in a game.");
+            }
+        } else {
+            if (!isFull() || activeUsernames.contains(name)) {
+                if (!hasUserWithName(name)) { // This is a new or reconnecting user, so we add them to the Lobby.
+                    userToUsername.put(context, name);
+                    if (!activeUsernames.contains(name)) {
+                        activeUsernames.add(name);
+                    }
+                    if (token != null && !token.isEmpty()) {
+                        usernameToReconnectToken.put(name, token);
+                    }
+                    // Preserve existing icon if reconnecting within grace period, else default
+                    if (!usernameToIcon.containsKey(name)) {
+                        usernameToIcon.put(name, DEFAULT_ICON);
+                    }
+                    // Attempt to retrieve previous icon (if it exists)
                     if (usernameToPreferredIcon.containsKey(name)) {
                         String iconID = usernameToPreferredIcon.get(name);
                         trySetUserIcon(iconID, context);
                     }
                 } else {
-                    throw new IllegalArgumentException("Cannot add a new player to a lobby currently in a game.");
+                    throw new IllegalArgumentException("Cannot add duplicate names.");
                 }
             } else {
-                if (!isFull()) {
-                    if (!hasUserWithName(name)) { // This is a new user with a new name, so we add them to the Lobby.
-                        userToUsername.put(context, name);
-                        if (!activeUsernames.contains(name)) {
-                            activeUsernames.add(name);
-                        }
-                        // Set icon to default
-                        usernameToIcon.put(name, DEFAULT_ICON);
-                        // Attempt to retrieve previous icon (if it exists)
-                        if (usernameToPreferredIcon.containsKey(name)) {
-                            String iconID = usernameToPreferredIcon.get(name);
-                            trySetUserIcon(iconID, context);
-                        }
-                    } else {
-                        throw new IllegalArgumentException("Cannot add duplicate names.");
-                    }
-                } else {
-                    throw new IllegalArgumentException("Cannot add the player because the lobby is full.");
-                }
+                throw new IllegalArgumentException("Cannot add the player because the lobby is full.");
             }
         }
     }
@@ -276,16 +366,17 @@ public class Lobby implements Serializable {
         }
 
         public void run() {
-            // If the user is still disconnected when the task runs, mark them as inactive
-            // and
-            // remove them from the lobby.
-            if (!userToUsername.values().contains(username) && activeUsernames.contains(username)) {
-                activeUsernames.remove(username);
+            synchronized (Lobby.this) {
+                // If the user is still disconnected when the task runs, mark them as inactive
+                // and remove them from the lobby.
+                if (!userToUsername.values().contains(username) && activeUsernames.contains(username)) {
+                    activeUsernames.remove(username);
 
-                if (usernameToIcon.containsKey(username)) {
-                    usernameToIcon.remove(username); // possible for users to disconnect before choosing icon
+                    if (!isInGame() && usernameToIcon.containsKey(username)) {
+                        usernameToIcon.remove(username); // possible for users to disconnect before choosing icon
+                    }
+                    updateAllUsers();
                 }
-                updateAllUsers();
             }
         }
     }
@@ -384,6 +475,9 @@ public class Lobby implements Serializable {
      *          to the specified WsContext. ({@code GameToJSONConverter.convert()})
      */
     synchronized public void updateUser(WsContext ctx, String userName) {
+        if (ctx == null || (ctx.session != null && !ctx.session.isOpen())) {
+            return;
+        }
         JSONObject message;
         if (isInGame()) {
             message = GameToJSONConverter.convert(game, userName); // sends the game state
@@ -397,7 +491,11 @@ public class Lobby implements Serializable {
         JSONObject icons = new JSONObject(usernameToIcon);
         message.put("icon", icons);
 
-        ctx.send(message.toString());
+        try {
+            ctx.send(message.toString());
+        } catch (Exception e) {
+            logger.warn("Failed to send update to user '{}': {}", userName, e.getMessage());
+        }
     }
 
     /**
@@ -414,6 +512,7 @@ public class Lobby implements Serializable {
         in.defaultReadObject();
         userToUsername = new ConcurrentHashMap<>();
         activeUsernames = new ConcurrentLinkedQueue<>();
+        usernameToReconnectToken = new ConcurrentHashMap<>();
         userTimeoutTimer = new Timer();
         cpuTickTimer = new Timer();
     }
@@ -436,10 +535,10 @@ public class Lobby implements Serializable {
         }
 
         String username = userToUsername.get(user);
-        // Verify that no user has the same icon
+        // Verify that no other user has the same icon
         if (!iconID.equals(DEFAULT_ICON)) { // all icons other than the default cannot be shared.
             for (String name : userToUsername.values()) {
-                if (usernameToIcon.containsKey(name) && usernameToIcon.get(name).equals(iconID)) {
+                if (!name.equals(username) && usernameToIcon.containsKey(name) && usernameToIcon.get(name).equals(iconID)) {
                     return;
                 }
             }

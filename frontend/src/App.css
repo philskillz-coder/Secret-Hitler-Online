@@ -227,3 +227,34 @@ textarea {
 #victory-header {
     width: 100%;
 }
+
+.connection-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 8px 16px;
+    background-color: #2b2220;
+    border-bottom: 2px solid var(--textColorHighlight);
+    color: var(--headerTextColor);
+    font-family: var(--textFont);
+    font-size: calc(10px + 1vmin);
+    font-weight: 700;
+}
+
+.connection-banner-disconnected {
+    background-color: #4a1c17;
+}
+
+.connection-banner-button {
+    font-size: calc(8px + 1.4vmin);
+    margin: 2px 4px;
+    padding: 6px 14px;
+    box-shadow: 0 3px 0 var(--buttonShadowFill);
+}
+
+.connection-banner-button-secondary {
+    background: var(--buttonDisabledFill);
+    box-shadow: 0 3px 0 var(--buttonDisabledShadowFill);
+}

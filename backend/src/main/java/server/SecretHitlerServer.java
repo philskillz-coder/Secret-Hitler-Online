@@ -19,8 +19,10 @@ import java.net.URI;
 import java.sql.*;
 
 import java.text.SimpleDateFormat;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 
 public class SecretHitlerServer {
@@ -33,6 +35,7 @@ public class SecretHitlerServer {
     // Passed to server
     public static final String PARAM_LOBBY = "lobby";
     public static final String PARAM_NAME = "name";
+    public static final String PARAM_TOKEN = "token";
     public static final String PARAM_COMMAND = "command";
     public static final String PARAM_TARGET = "target";
     public static final String PARAM_VOTE = "vote";
@@ -121,6 +124,9 @@ public class SecretHitlerServer {
 
         // Only initialize Javalin communication after the database has been queried.
         Javalin serverApp = Javalin.create(config -> {
+            config.jetty.wsFactoryConfig(wsFactory -> {
+                wsFactory.setIdleTimeout(Duration.ofMinutes(5));
+            });
             config.plugins.enableCors(cors -> {
                 if (ApplicationConfig.DEBUG) {
                     cors.add(it -> {
@@ -142,6 +148,8 @@ public class SecretHitlerServer {
             wsHandler.onConnect(SecretHitlerServer::onWebsocketConnect);
             wsHandler.onMessage(SecretHitlerServer::onWebSocketMessage);
             wsHandler.onClose(SecretHitlerServer::onWebSocketClose);
+            wsHandler.onError(ctx -> logger.warn("WebSocket error on session {}: {}",
+                    ctx.getSessionId(), ctx.error() != null ? ctx.error().getMessage() : "unknown"));
         });
 
         // Add hook for termination that backs up the lobbies to the database.
@@ -401,6 +409,7 @@ public class SecretHitlerServer {
     public static void checkLogin(Context ctx) {
         String lobbyCode = ctx.queryParam(PARAM_LOBBY);
         String name = ctx.queryParam(PARAM_NAME);
+        String token = ctx.queryParam(PARAM_TOKEN);
         if (lobbyCode == null || name == null || name.isEmpty() || name.isBlank()) {
             ctx.status(400);
             ctx.result("Lobby and name must be specified.");
@@ -413,23 +422,31 @@ public class SecretHitlerServer {
         } else { // the lobby exists
             Lobby lobby = codeToLobby.get(lobbyCode);
 
-            if (lobby.isFull()) {
-                ctx.status(489);
-                ctx.result("The lobby is currently full.");
-            } else if (lobby.isInGame()) {
-                if (lobby.canAddUserDuringGame(name)) {
+            synchronized (lobby) {
+                if (lobby.isInGame()) {
+                    if (lobby.canAddUserDuringGame(name, token)) {
+                        ctx.status(200);
+                        ctx.result("Login request valid (re-joining an existing game).");
+                    } else if (lobby.hasUserWithName(name)) {
+                        ctx.status(403);
+                        ctx.result("There is already a user with the name '" + name + "' in the lobby.");
+                    } else {
+                        ctx.status(488);
+                        ctx.result("The lobby is currently in a game.");
+                    }
+                } else if (lobby.canReplaceUserInLobby(name, token)) {
                     ctx.status(200);
-                    ctx.result("Login request valid (re-joining an existing game).");
-                } else {
-                    ctx.status(488);
-                    ctx.result("The lobby is currently in a game.");
+                    ctx.result("Login request valid (reconnecting to lobby).");
+                } else if (lobby.hasUserWithName(name)) { // repeat username.
+                    ctx.status(403);
+                    ctx.result("There is already a user with the name '" + name + "' in the lobby.");
+                } else if (lobby.isFull() && !lobby.isActiveUsername(name)) {
+                    ctx.status(489);
+                    ctx.result("The lobby is currently full.");
+                } else { // unique username or grace-period reconnect found. Return OK.
+                    ctx.status(200);
+                    ctx.result("Login request valid.");
                 }
-            } else if (lobby.hasUserWithName(name)) { // repeat username.
-                ctx.status(403);
-                ctx.result("There is already a user with the name '" + name + "' in the lobby.");
-            } else { // unique username found. Return OK.
-                ctx.status(200);
-                ctx.result("Login request valid.");
             }
         }
     }
@@ -513,10 +530,12 @@ public class SecretHitlerServer {
         // Sanitize user input
         String code = ctx.queryParam(PARAM_LOBBY);
         String name = ctx.queryParam(PARAM_NAME);
+        String token = ctx.queryParam(PARAM_TOKEN);
 
         if (code == null || name == null || name.isEmpty() || name.isBlank()) {
             logger.debug("FAILED (Lobby or name is empty/null)");
             ctx.session.close(StatusCode.PROTOCOL, "Lobby and name must be specified.");
+            return;
         }
 
         logger.debug("Attempting to connect user '" + name + "' to lobby '" + code + "': ");
@@ -527,24 +546,54 @@ public class SecretHitlerServer {
         }
 
         Lobby lobby = codeToLobby.get(code);
-        if (lobby.hasUserWithName(name)) { // duplicate names not allowed
-            logger.debug("FAILED (Repeat username)");
-            ctx.session.close(StatusCode.PROTOCOL, "A user with the name " + name + " is already in the lobby.");
-            return;
-        } else if (lobby.isFull()) {
-            logger.debug("FAILED (Lobby is full)");
-            ctx.session.close(StatusCode.PROTOCOL, "The lobby " + code + " is currently full.");
-            return;
-        } else if (lobby.isInGame() && !lobby.canAddUserDuringGame(name)) {
-            logger.debug("FAILED (Lobby in game)");
-            ctx.session.close(StatusCode.PROTOCOL, "The lobby " + code + " is currently in a game..");
-            return;
+        WsContext replacedCtx = null;
+        synchronized (lobby) {
+            if (lobby.isInGame()) {
+                if (!lobby.canAddUserDuringGame(name, token)) {
+                    if (lobby.hasUserWithName(name)) {
+                        logger.debug("FAILED (Repeat username during game)");
+                        ctx.session.close(StatusCode.PROTOCOL, "A user with the name " + name + " is already in the lobby.");
+                    } else {
+                        logger.debug("FAILED (Lobby in game)");
+                        ctx.session.close(StatusCode.PROTOCOL, "The lobby " + code + " is currently in a game.");
+                    }
+                    return;
+                }
+            } else {
+                boolean canReplace = lobby.canReplaceUserInLobby(name, token);
+                if (lobby.hasUserWithName(name) && !canReplace) { // duplicate names not allowed
+                    logger.debug("FAILED (Repeat username)");
+                    ctx.session.close(StatusCode.PROTOCOL, "A user with the name " + name + " is already in the lobby.");
+                    return;
+                } else if (lobby.isFull() && !lobby.isActiveUsername(name) && !canReplace) {
+                    logger.debug("FAILED (Lobby is full)");
+                    ctx.session.close(StatusCode.PROTOCOL, "The lobby " + code + " is currently full.");
+                    return;
+                }
+            }
+
+            // Detach any closed or matching-token stale socket before adding the new one.
+            replacedCtx = lobby.detachReplaceableConnection(name, token);
+            if (replacedCtx != null) {
+                userToLobby.remove(replacedCtx);
+            }
+
+            logger.debug("SUCCESS");
+            lobby.addUser(ctx, name, token);
+            userToLobby.put(ctx, lobby); // keep track of which lobby this connection is in.
+            ctx.enableAutomaticPings(15, TimeUnit.SECONDS);
+            lobby.resetTimeout();
+            lobby.updateAllUsers();
+            hasLobbyChanged = true;
         }
-        logger.debug("SUCCESS");
-        lobby.addUser(ctx, name);
-        userToLobby.put(ctx, lobby); // keep track of which lobby this connection is in.
-        lobby.updateAllUsers();
-        hasLobbyChanged = true;
+
+        if (replacedCtx != null && replacedCtx.session != null && replacedCtx.session.isOpen()) {
+            try {
+                replacedCtx.session.close(StatusCode.NORMAL, "Replaced by a newer connection.");
+            } catch (Exception e) {
+                logger.debug("Error closing replaced websocket for user '{}': {}", name, e.getMessage());
+            }
+        }
     }
 
     /**

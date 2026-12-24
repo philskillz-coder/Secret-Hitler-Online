@@ -47,6 +47,9 @@ import {
   DEBUG,
   PACKET_PONG,
   PING_INTERVAL,
+  PONG_TIMEOUT,
+  RECONNECT_BASE_DELAY,
+  RECONNECT_MAX_DELAY,
   SERVER_PING,
   PARAM_ICON,
   PARAM_INVESTIGATION,
@@ -124,6 +127,64 @@ const DEFAULT_GAME_STATE: GameState = {
 
 const COOKIE_NAME = "name";
 const COOKIE_LOBBY = "lobby";
+const SESSION_TOKEN_KEY = "sh_reconnect_token";
+const SESSION_ACTIVE_KEY = "sh_active_session";
+
+function getOrCreateReconnectToken(): string {
+  try {
+    const existing = window.sessionStorage.getItem(SESSION_TOKEN_KEY);
+    if (existing) {
+      return existing;
+    }
+    const generated =
+      Math.random().toString(36).slice(2) + Date.now().toString(36);
+    window.sessionStorage.setItem(SESSION_TOKEN_KEY, generated);
+    return generated;
+  } catch {
+    return Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+}
+
+function saveActiveSession(name: string, lobby: string): void {
+  try {
+    window.sessionStorage.setItem(
+      SESSION_ACTIVE_KEY,
+      JSON.stringify({ name, lobby })
+    );
+  } catch {
+    // Ignore storage errors (e.g. private browsing restrictions)
+  }
+}
+
+function loadActiveSession(): { name: string; lobby: string } | null {
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_ACTIVE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.name === "string" &&
+      typeof parsed.lobby === "string" &&
+      parsed.name.length > 0 &&
+      parsed.lobby.length === LOBBY_CODE_LENGTH
+    ) {
+      return { name: parsed.name, lobby: parsed.lobby };
+    }
+  } catch {
+    // Ignore parse/storage errors
+  }
+  return null;
+}
+
+function clearActiveSession(): void {
+  try {
+    window.sessionStorage.removeItem(SESSION_ACTIVE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 if (DEBUG) {
   console.warn("Running in debug mode.");
@@ -132,6 +193,8 @@ if (DEBUG) {
 // TODO: Turn App into a functional component
 // TODO: Refactor out pages into separate components
 // TODO: Refactor out AnimationQueue
+
+type ConnectionStatus = "connected" | "reconnecting" | "disconnected";
 
 // TODO: Remove this type and replace with actual state variables.
 type AppState = {
@@ -163,6 +226,8 @@ type AppState = {
   eventBarMessage: string;
   statusBarText: string;
   allAnimationsFinished: boolean;
+  connectionStatus: ConnectionStatus;
+  reconnectAttempt: number;
 };
 
 const defaultAppState: AppState = {
@@ -192,12 +257,17 @@ const defaultAppState: AppState = {
   eventBarMessage: "",
   statusBarText: "---",
   allAnimationsFinished: true,
+  connectionStatus: "connected",
+  reconnectAttempt: 0,
 };
 
 class App extends Component<{}, AppState> {
   websocket?: WebSocket = undefined;
   failedConnections: number = 0;
   pingInterval?: NodeJS.Timeout = undefined;
+  pongTimeout?: NodeJS.Timeout = undefined;
+  reconnectTimeout?: NodeJS.Timeout = undefined;
+  reconnectToken: string = getOrCreateReconnectToken();
   reconnectOnConnectionClosed: boolean = true;
   snackbarMessages: number = 0;
   animationQueue: (() => void)[] = [];
@@ -227,6 +297,10 @@ class App extends Component<{}, AppState> {
     this.onWebSocketClose = this.onWebSocketClose.bind(this);
     this.tryOpenWebSocket = this.tryOpenWebSocket.bind(this);
     this.onClickLeaveLobby = this.onClickLeaveLobby.bind(this);
+    this.onClickReconnectNow = this.onClickReconnectNow.bind(this);
+    this.onClickReturnToLogin = this.onClickReturnToLogin.bind(this);
+    this.handleNetworkOnline = this.handleNetworkOnline.bind(this);
+    this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
     this.onClickCopy = this.onClickCopy.bind(this);
     this.onClickStartGame = this.onClickStartGame.bind(this);
     this.sendWSCommand = this.sendWSCommand.bind(this);
@@ -243,7 +317,118 @@ class App extends Component<{}, AppState> {
 
     // Ping the server to wake it up if it's not currently being used
     // This reduces the delay users experience when starting lobbies
-    fetch(SERVER_ADDRESS_HTTP + SERVER_PING);
+    fetch(SERVER_ADDRESS_HTTP + SERVER_PING).catch(() => {});
+  }
+
+  componentDidMount() {
+    window.addEventListener("online", this.handleNetworkOnline);
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
+
+    // If the user refreshed the page while in a lobby or game, automatically rejoin
+    // unless they opened a link for a different lobby.
+    const urlLobby = new URLSearchParams(window.location.search).get("lobby");
+    const savedSession = loadActiveSession();
+    if (
+      savedSession &&
+      (!urlLobby || urlLobby.toUpperCase().substr(0, LOBBY_CODE_LENGTH) === savedSession.lobby)
+    ) {
+      this.setState({
+        joinName: savedSession.name,
+        joinLobby: savedSession.lobby,
+        joinError: "Reconnecting to lobby " + savedSession.lobby + "...",
+      });
+      this.tryLogin(savedSession.name, savedSession.lobby)
+        .then((response) => {
+          if (response.ok) {
+            this.tryOpenWebSocket(savedSession.name, savedSession.lobby);
+          } else {
+            clearActiveSession();
+            this.setState({ joinError: "" });
+          }
+        })
+        .catch(() => {
+          this.setState({
+            joinError:
+              "Could not automatically reconnect. Click JOIN to try again.",
+          });
+        });
+    }
+  }
+
+  componentWillUnmount() {
+    window.removeEventListener("online", this.handleNetworkOnline);
+    document.removeEventListener(
+      "visibilitychange",
+      this.handleVisibilityChange
+    );
+    this.clearConnectionTimers();
+    this.reconnectOnConnectionClosed = false;
+    if (this.websocket) {
+      this.websocket.onopen = null;
+      this.websocket.onmessage = null;
+      this.websocket.onclose = null;
+      this.websocket.onerror = null;
+      this.websocket.close();
+      this.websocket = undefined;
+    }
+  }
+
+  clearConnectionTimers() {
+    if (this.pingInterval) {
+      clearInterval(this.pingInterval);
+      this.pingInterval = undefined;
+    }
+    if (this.pongTimeout) {
+      clearTimeout(this.pongTimeout);
+      this.pongTimeout = undefined;
+    }
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = undefined;
+    }
+  }
+
+  handleNetworkOnline() {
+    if (
+      this.state.page !== PAGE.LOGIN &&
+      this.reconnectOnConnectionClosed &&
+      (!this.websocket || this.websocket.readyState !== WebSocket.OPEN)
+    ) {
+      this.onClickReconnectNow();
+    }
+  }
+
+  handleVisibilityChange() {
+    if (
+      document.visibilityState === "visible" &&
+      this.state.page !== PAGE.LOGIN &&
+      this.reconnectOnConnectionClosed
+    ) {
+      if (!this.websocket || this.websocket.readyState !== WebSocket.OPEN) {
+        this.onClickReconnectNow();
+      } else {
+        // Verify the socket survived backgrounding by sending an immediate ping
+        this.sendPingWithTimeout(this.websocket);
+      }
+    }
+  }
+
+  sendPingWithTimeout(ws: WebSocket) {
+    if (ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    this.sendWSCommand({ command: WSCommandType.PING });
+    if (this.pongTimeout) {
+      clearTimeout(this.pongTimeout);
+    }
+    this.pongTimeout = setTimeout(() => {
+      if (this.websocket === ws) {
+        if (DEBUG) {
+          console.warn("Server ping timed out; closing stale websocket to reconnect.");
+        }
+        ws.close();
+      }
+    }, PONG_TIMEOUT);
   }
 
   /////////// Server Communication
@@ -272,9 +457,11 @@ class App extends Component<{}, AppState> {
       SERVER_ADDRESS_HTTP +
         CHECK_LOGIN +
         "?name=" +
-        encodeURI(name) +
+        encodeURIComponent(name) +
         "&lobby=" +
-        encodeURI(lobby)
+        encodeURIComponent(lobby) +
+        "&token=" +
+        encodeURIComponent(this.reconnectToken)
     );
   }
 
@@ -282,11 +469,11 @@ class App extends Component<{}, AppState> {
    * Attempts to open a WebSocket with the server.
    * @param name the name of the user to connect with.
    * @param lobby the lobby to connect with.
-   * @effects If a connection was successfully established, sets the state with the {@code name}, {@code lobby},
-   *          and {@code ws} parameters. The WebSocket has a message callback to this.onWebSocketMessage().
-   * @return {boolean} true if the connection was opened successfully. Otherwise, returns false.
+   * @param isReconnect whether this connection attempt is an automatic or manual reconnect.
+   * @effects Opens a WebSocket with message/open/close handlers and heartbeat pings.
+   * @return {boolean} true if the WebSocket was created successfully. Otherwise, returns false.
    */
-  tryOpenWebSocket(name: string, lobby: string) {
+  tryOpenWebSocket(name: string, lobby: string, isReconnect: boolean = false) {
     if (DEBUG) {
       console.log("Opening connection with lobby: " + lobby);
       console.log("Failed connections: " + this.failedConnections);
@@ -298,30 +485,46 @@ class App extends Component<{}, AppState> {
       "?name=" +
       encodeURIComponent(name) +
       "&lobby=" +
-      encodeURIComponent(lobby);
+      encodeURIComponent(lobby) +
+      "&token=" +
+      encodeURIComponent(this.reconnectToken);
     if (DEBUG) {
       console.trace("TryOpenWebsocket URL: " + url);
     }
 
-    // Close existing websocket
+    this.clearConnectionTimers();
+
+    // Close existing websocket without triggering reconnect
     if (this.websocket) {
-      // Clear onClose event to prevent reconnection
-      this.websocket.onclose = () => {};
+      this.websocket.onopen = null;
+      this.websocket.onmessage = null;
+      this.websocket.onclose = null;
+      this.websocket.onerror = null;
       this.websocket.close();
       this.websocket = undefined;
     }
 
-    let ws = new WebSocket(url);
-    if (ws.OPEN) {
-      console.log("Websocket opened successfully to " + url);
-      this.websocket = ws;
-      this.reconnectOnConnectionClosed = true;
-      // Only move the player to the lobby page if they were logging in.
-      // This is to prevent the bug where players flash in/out of the lobby page
-      // at random points in the game.
-      if (this.state.page === PAGE.LOGIN) {
-        this.setState({ page: PAGE.LOBBY });
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch (e) {
+      if (DEBUG) {
+        console.error("Failed to create WebSocket:", e);
       }
+      return false;
+    }
+
+    this.websocket = ws;
+    this.reconnectOnConnectionClosed = true;
+    saveActiveSession(name, lobby);
+
+    // Only move the player to the lobby page if they were logging in.
+    // This is to prevent the bug where players flash in/out of the lobby page
+    // at random points in the game.
+    if (this.state.page === PAGE.LOGIN) {
+      this.setState({ page: PAGE.LOBBY });
+    }
+    if (!isReconnect) {
       this.setState({
         name: name,
         lobby: lobby,
@@ -331,77 +534,129 @@ class App extends Component<{}, AppState> {
         joinError: "",
         createLobbyName: "",
         createLobbyError: "",
+        connectionStatus: "connected",
+        reconnectAttempt: 0,
       });
-      ws.onmessage = (msg) => this.onWebSocketMessage(msg);
-      ws.onclose = () => this.onWebSocketClose();
+    } else {
+      this.setState({
+        name: name,
+        lobby: lobby,
+        connectionStatus: "reconnecting",
+      });
+    }
 
-      // Ping the web server at a set interval.
+    ws.onopen = () => {
+      if (this.websocket !== ws) {
+        return;
+      }
+      if (DEBUG) {
+        console.log("Websocket opened successfully to " + url);
+      }
+      this.failedConnections = 0;
+      this.setState({
+        connectionStatus: "connected",
+        reconnectAttempt: 0,
+      });
+      if (isReconnect) {
+        this.showSnackBar("Reconnected!");
+      }
+
+      // Ping the web server at a regular interval and detect missed pongs.
       if (this.pingInterval) {
         clearInterval(this.pingInterval);
       }
       this.pingInterval = setInterval(() => {
-        this.sendWSCommand({ command: WSCommandType.PING });
+        if (this.websocket === ws) {
+          this.sendPingWithTimeout(ws);
+        }
       }, PING_INTERVAL);
+    };
 
-      return true;
-    } else {
-      return false;
+    ws.onmessage = (msg) => {
+      if (this.websocket !== ws) {
+        return;
+      }
+      this.onWebSocketMessage(msg);
+    };
+
+    ws.onerror = (err) => {
+      if (DEBUG) {
+        console.warn("Websocket error:", err);
+      }
+    };
+
+    ws.onclose = (event) => {
+      if (this.websocket !== ws) {
+        return;
+      }
+      this.onWebSocketClose(event);
+    };
+
+    return true;
+  }
+
+  onClickReconnectNow() {
+    if (this.state.page === PAGE.LOGIN) {
+      return;
     }
+    this.clearConnectionTimers();
+    this.failedConnections = 0;
+    this.reconnectOnConnectionClosed = true;
+    this.setState({
+      connectionStatus: "reconnecting",
+      reconnectAttempt: 1,
+    });
+    this.tryOpenWebSocket(this.state.name, this.state.lobby, true);
+  }
+
+  onClickReturnToLogin() {
+    this.reconnectOnConnectionClosed = false;
+    this.clearConnectionTimers();
+    clearActiveSession();
+    if (this.websocket) {
+      this.websocket.onopen = null;
+      this.websocket.onmessage = null;
+      this.websocket.onclose = null;
+      this.websocket.onerror = null;
+      this.websocket.close();
+      this.websocket = undefined;
+    }
+    this.setState({
+      page: PAGE.LOGIN,
+      joinName: this.state.name,
+      joinLobby: this.state.lobby,
+      joinError: "",
+      connectionStatus: "connected",
+      reconnectAttempt: 0,
+    });
+    this.clearAnimationQueue();
   }
 
   /**
    * Called when the websocket closes.
-   * @effects attempts to reopen the websocket connection.
-   *          If the user pressed the "Leave Lobby" button or a maximum number of attempts has been reached
-   *          ({@code MAX_FAILED_CONNECTIONS}), does not reopen the websocket connection and returns the user to the
-   *          login screen with a relevant error message.
+   * @effects attempts to reopen the websocket connection with exponential backoff.
+   *          If the user pressed the "Leave Lobby" button or the lobby no longer exists,
+   *          returns the user to the login screen. If automatic retries are exhausted,
+   *          keeps the user on screen with a manual Reconnect button.
    */
-  onWebSocketClose() {
-    // Clear the server ping interval when the socket is closed.
-    if (this.pingInterval) {
-      clearInterval(this.pingInterval);
-    }
+  onWebSocketClose(event?: CloseEvent) {
+    // Clear heartbeat timers when the socket is closed.
+    this.clearConnectionTimers();
 
+    const closeReason = event?.reason || "";
     console.log(
       "A websocket closed: " +
         this.websocket?.url +
-        ". Reopening to current lobby " +
-        this.state.lobby
+        " (code=" +
+        event?.code +
+        ", reason=" +
+        closeReason +
+        ")."
     );
-    //
 
-    if (
-      this.reconnectOnConnectionClosed &&
-      this.failedConnections < MAX_FAILED_CONNECTIONS
-    ) {
-      if (this.failedConnections >= 1) {
-        // Only show the error bar if the first attempt has failed.
-        this.showSnackBar("Lost connection to the server: retrying...");
-        ReactGA.event({
-          category: "Lost Server Connection",
-          action: "User lost connection to the server. (>1 attempts)",
-        });
-      }
-      this.failedConnections += 1;
-      this.tryOpenWebSocket(this.state.name, this.state.lobby);
-    } else if (this.reconnectOnConnectionClosed) {
-      if (DEBUG) {
-        console.log("Disconnecting from lobby.");
-      }
-      this.setState({
-        joinName: this.state.name,
-        joinLobby: this.state.lobby,
-        joinError: "Disconnected from the lobby.",
-        page: PAGE.LOGIN,
-      });
-      ReactGA.event({
-        category: "Lost Server Connection (Terminal)",
-        action:
-          "User was unable to reconnect to the server. (max attempts reached)",
-      });
-      this.clearAnimationQueue();
-    } else {
+    if (!this.reconnectOnConnectionClosed) {
       // User purposefully closed the connection.
+      clearActiveSession();
       if (this.gameOver) {
         // Do not reopen if the game is over, since disconnecting is intentional.
       } else {
@@ -410,14 +665,85 @@ class App extends Component<{}, AppState> {
           joinName: this.state.name,
           joinLobby: this.state.lobby,
           joinError: "",
+          connectionStatus: "connected",
+          reconnectAttempt: 0,
         });
         this.clearAnimationQueue();
       }
+      return;
+    }
+
+    // If the server explicitly closed because the lobby no longer exists or timed out,
+    // stop retrying and send the player back to login with a clear message.
+    const isTerminalLobbyClose =
+      closeReason.includes("does not exist") ||
+      closeReason.includes("has timed out");
+    if (isTerminalLobbyClose) {
+      clearActiveSession();
+      this.setState({
+        joinName: this.state.name,
+        joinLobby: this.state.lobby,
+        joinError: closeReason || "Disconnected from the lobby.",
+        page: PAGE.LOGIN,
+        connectionStatus: "connected",
+        reconnectAttempt: 0,
+      });
+      this.clearAnimationQueue();
+      return;
+    }
+
+    if (this.failedConnections < MAX_FAILED_CONNECTIONS) {
+      this.failedConnections += 1;
+      const delay = Math.min(
+        RECONNECT_BASE_DELAY * Math.pow(2, this.failedConnections - 1),
+        RECONNECT_MAX_DELAY
+      );
+
+      this.setState({
+        connectionStatus: "reconnecting",
+        reconnectAttempt: this.failedConnections,
+      });
+
+      if (this.failedConnections === 1) {
+        this.showSnackBar("Lost connection to the server: retrying...");
+        ReactGA.event({
+          category: "Lost Server Connection",
+          action: "User lost connection to the server.",
+        });
+      }
+
+      this.reconnectTimeout = setTimeout(() => {
+        if (this.reconnectOnConnectionClosed && this.state.page !== PAGE.LOGIN) {
+          this.tryOpenWebSocket(this.state.name, this.state.lobby, true);
+        }
+      }, delay);
+    } else {
+      if (DEBUG) {
+        console.log("Max automatic reconnect attempts reached.");
+      }
+      this.setState({
+        connectionStatus: "disconnected",
+      });
+      ReactGA.event({
+        category: "Lost Server Connection (Terminal)",
+        action:
+          "User was unable to reconnect to the server. (max attempts reached)",
+      });
     }
   }
 
   async onWebSocketMessage(msg: MessageEvent) {
     this.failedConnections = 0;
+    if (this.pongTimeout) {
+      clearTimeout(this.pongTimeout);
+      this.pongTimeout = undefined;
+    }
+    if (this.state.connectionStatus !== "connected") {
+      this.setState({
+        connectionStatus: "connected",
+        reconnectAttempt: 0,
+      });
+    }
     let message = JSON.parse(msg.data);
     // Decode message contents as communication is encoded
     if (DEBUG) {
@@ -495,13 +821,62 @@ class App extends Component<{}, AppState> {
     if (DEBUG) {
       console.log(JSON.stringify(data));
     }
-    if (this.websocket !== undefined) {
+    if (
+      this.websocket !== undefined &&
+      this.websocket.readyState === WebSocket.OPEN
+    ) {
       this.websocket.send(JSON.stringify(data));
-    } else {
-      this.showSnackBar(
-        "Could not connect to the server. Try refreshing the page if this happens again."
+    } else if (request.command !== WSCommandType.PING) {
+      this.showSnackBar("Connection lost — reconnecting to the server...");
+      if (this.state.connectionStatus === "disconnected") {
+        this.onClickReconnectNow();
+      }
+    }
+  }
+
+  renderConnectionBanner() {
+    if (this.state.connectionStatus === "connected") {
+      return null;
+    }
+    if (this.state.connectionStatus === "reconnecting") {
+      return (
+        <div className="connection-banner" role="status">
+          <span>
+            Connection lost. Reconnecting
+            {this.state.reconnectAttempt > 0
+              ? ` (attempt ${this.state.reconnectAttempt}/${MAX_FAILED_CONNECTIONS})`
+              : ""}
+            ...
+          </span>
+          <button
+            className="connection-banner-button"
+            onClick={this.onClickReconnectNow}
+          >
+            RECONNECT NOW
+          </button>
+        </div>
       );
     }
+    return (
+      <div
+        className="connection-banner connection-banner-disconnected"
+        role="alert"
+      >
+        <span>Disconnected from the server.</span>
+        <button
+          className="connection-banner-button"
+          onClick={this.onClickReconnectNow}
+        >
+          RECONNECT
+        </button>
+        <button
+          className="connection-banner-button connection-banner-button-secondary"
+          onClick={this.onClickReturnToLogin}
+        >
+          BACK TO LOGIN
+        </button>
+      </div>
+    );
   }
 
   //</editor-fold>
@@ -602,17 +977,17 @@ class App extends Component<{}, AppState> {
           }
         } else {
           // Username and lobby were verified. Try to open websocket.
-          if (
-            !this.tryOpenWebSocket(this.state.joinName, this.state.joinLobby)
-          ) {
+          const joinName = this.state.joinName;
+          const joinLobby = this.state.joinLobby;
+          if (!this.tryOpenWebSocket(joinName, joinLobby)) {
             this.setState({
               joinError:
                 "There was an error connecting to the server. Please try again.",
             });
           } else {
             // Save the username and lobby login
-            Cookies.set(COOKIE_NAME, this.state.name, { expires: 7 });
-            Cookies.set(COOKIE_LOBBY, this.state.joinLobby);
+            Cookies.set(COOKIE_NAME, joinName, { expires: 7 });
+            Cookies.set(COOKIE_LOBBY, joinLobby);
           }
         }
       })
@@ -629,11 +1004,12 @@ class App extends Component<{}, AppState> {
    */
   onClickCreateLobby = () => {
     this.setState({ createLobbyError: "Connecting..." });
+    const createLobbyName = this.state.createLobbyName;
     this.tryCreateLobby()
       .then((response) => {
         if (response.ok) {
           response.text().then((lobbyCode) => {
-            if (!this.tryOpenWebSocket(this.state.createLobbyName, lobbyCode)) {
+            if (!this.tryOpenWebSocket(createLobbyName, lobbyCode)) {
               // if the connection failed
               this.setState({
                 createLobbyError:
@@ -649,7 +1025,7 @@ class App extends Component<{}, AppState> {
                 action: "Successfully created new lobby.",
               });
               // Save the username and lobby login
-              Cookies.set(COOKIE_NAME, this.state.name, { expires: 7 });
+              Cookies.set(COOKIE_NAME, createLobbyName, { expires: 7 });
               Cookies.set(COOKIE_LOBBY, lobbyCode);
             }
           });
@@ -839,8 +1215,14 @@ class App extends Component<{}, AppState> {
   }
 
   onClickLeaveLobby() {
-    this.websocket?.close();
     this.reconnectOnConnectionClosed = false;
+    this.clearConnectionTimers();
+    clearActiveSession();
+    if (this.websocket) {
+      this.websocket.close();
+    } else {
+      this.onClickReturnToLogin();
+    }
   }
 
   onClickCopy() {
@@ -878,6 +1260,7 @@ class App extends Component<{}, AppState> {
     return (
       <div className="App">
         <header className="App-header">SECRET-HITLER.ONLINE</header>
+        {this.renderConnectionBanner()}
 
         <CustomAlert show={this.state.showAlert}>
           {this.state.alertContent}
@@ -1702,6 +2085,7 @@ class App extends Component<{}, AppState> {
     return (
       <div className="App" style={{ textAlign: "center" }}>
         <header className="App-header">SECRET-HITLER.ONLINE</header>
+        {this.renderConnectionBanner()}
 
         <CustomAlert show={this.state.showAlert}>
           {this.state.alertContent}
