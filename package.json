@@ -1,0 +1,19 @@
+{
+  "name": "secret-hitler-online",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --parallel --stream -r run dev",
+    "dev:server": "pnpm --filter @sh/server dev",
+    "dev:web": "pnpm --filter @sh/web dev",
+    "build": "pnpm --filter @sh/shared build && pnpm --filter @sh/server build && pnpm --filter @sh/web build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "pnpm -r run typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

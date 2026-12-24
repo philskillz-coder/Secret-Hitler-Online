@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Germania One", cursive;
+  --font-sans: "Montserrat", system-ui, -apple-system, sans-serif;
+  --color-sh-orange: #e05b2b;
+  --color-sh-orange-dark: #b4431a;
+  --color-sh-orange-light: #e67a53;
+  --color-sh-teal: #5a9ba6;
+  --color-sh-teal-dark: #386f8b;
+  --color-sh-bg: #4d4945;
+  --color-sh-dark: #372e25;
+  --color-sh-panel: #26201b;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-sh-bg);
+    color: #ffffff;
+    margin: 0;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.sh-btn {
+  font-family: var(--font-display);
+  background-color: var(--color-sh-orange);
+  color: #ffffff;
+  border-radius: 0.625rem;
+  box-shadow: 0 4px 0 var(--color-sh-orange-dark);
+  transition: transform 0.1s ease, background-color 0.15s ease, box-shadow 0.1s ease;
+  cursor: pointer;
+}
+
+.sh-btn:hover:not(:disabled) {
+  background-color: var(--color-sh-orange-light);
+}
+
+.sh-btn:active:not(:disabled) {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 var(--color-sh-orange-dark);
+}
+
+.sh-btn:disabled {
+  background-color: #928079;
+  box-shadow: 0 4px 0 #766058;
+  cursor: not-allowed;
+  opacity: 0.8;
+}
+
+.sh-btn-teal {
+  background-color: var(--color-sh-teal);
+  box-shadow: 0 4px 0 var(--color-sh-teal-dark);
+}
+
+.sh-btn-teal:hover:not(:disabled) {
+  background-color: #7abcca;
+}
+
+.sh-btn-teal:active:not(:disabled) {
+  box-shadow: 0 1px 0 var(--color-sh-teal-dark);
+}

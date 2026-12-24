@@ -1,67 +1,35 @@
-# Development setup for Secret Hitler Online
+# Secret Hitler Online (TypeScript Edition)
 
-## Quick start using Docker:
-- Run everything with Docker Compose (DB + backend + frontend):
-  - `docker compose up --build`
-  - Open frontend: [http://localhost:3000](http://localhost:3000)
-  - Backend health: [http://localhost:4040/ping](http://localhost:4040/ping)
-- Alternative: only DB in Docker, run app locally:
-  - `docker compose up -d db`  (or use docker run …)
-  - `export DATABASE_URL=postgres://secret:secret@localhost:5432/secrethitler`
-  - In backend/: `./gradlew runLocal`
-  - In frontend/: `npm install && npm run devLocal`
-  - Open frontend: [http://localhost:3000](http://localhost:3000)
+Lightweight full-stack TypeScript rewrite using **Node.js 22**, **Fastify 5**, **`@fastify/websocket`**, **Vite 6**, **React 19**, **Tailwind CSS v4**, and **Zod**.
 
-Your setup will vary depending on if you're only making changes to the frontend, or if you're making changes to the frontend and the backend at once.
+## Architecture
 
-## Frontend Only
+- `packages/shared`: Shared TypeScript types, constants, and Zod WebSocket schemas.
+- `apps/server`: In-memory Fastify 5 + WebSocket server, Secret Hitler rules engine, CPU bots, and static SPA hosting in production.
+- `apps/web`: Vite + React 19 + Tailwind CSS v4 frontend with automatic heartbeat, exponential-backoff reconnect, and session auto-rejoin.
 
-Follow these instructions if you are only making changes to the frontend. These instructions will allow you to connect to the development server rather than needing to run the instance locally.
-
-### Running frontend server
-
-Open a terminal window and run the following commands to clone the project and set up the frontend dependencies:
+## Local Development
 
 ```bash
-git clone git@github.com:ShrimpCryptid/Secret-Hitler-Online.git
-cd Secret-Hitler-Online/frontend
-
-npm install
-npm run devServer
+pnpm install
+pnpm --filter @sh/shared build
+pnpm dev
 ```
 
-The webpage should open automatically in your browser, but is usually hosted at [localhost:3000](http://localhost:3000).
+- Backend: `http://localhost:6600` (`/api/ping`, `/ws`)
+- Frontend (Vite dev server with proxy): `http://localhost:5173`
 
-## Changing frontend + backend
-
-If you're modifying the backend, you'll need to run the server locally. You'll need two terminal windows to run the frontend and backend.
-
-### Running backend server
-
-In your first terminal, clone the repo if you haven't yet. Navigate to the `backend` subdirectory, then use gradle to start the server.
+## Tests & Build
 
 ```bash
-git clone git@github.com:ShrimpCryptid/Secret-Hitler-Online.git
-cd Secret-Hitler-Online/backend
-
-./gradlew runLocal
+pnpm test
+pnpm build
 ```
 
-This will start the backend server at [`http://localhost:4040`](http://localhost:4040) by default. This will also set the server in debug-mode, so the CORS policy will not block access from the frontend.
-
-**Every time you make changes to Java files, you'll need to stop and restart the development server.**
-
-You can also run the backend-server using your preferred IDE by launching the Main-method in `ApplicationTest` found in the test directory.
-
-### Running frontend server
-
-Open another terminal at the root of the project, and run the following commands.
+## Production (Single Docker Container)
 
 ```bash
-cd frontend
-
-npm install
-npm run devLocal
+docker compose up -d --build
 ```
 
-Note: You may need to modify `.env.local` based on the address your dev server is mounted to. By default, `.env.local` is configured to use `localhost:4040`.
+The single container serves both the built React frontend and the Fastify API/WebSocket server on `127.0.0.1:6600`, ready to sit behind Nginx.
