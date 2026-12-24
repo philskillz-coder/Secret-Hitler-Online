@@ -1,0 +1,13 @@
+{
+  "install": "bash .agents/setup.sh",
+  "terminals": [
+    {
+      "name": "Backend",
+      "command": "cd backend && JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 ./gradlew runLocal"
+    },
+    {
+      "name": "Frontend",
+      "command": "cd frontend && BROWSER=none npm run devLocal"
+    }
+  ]
+}
